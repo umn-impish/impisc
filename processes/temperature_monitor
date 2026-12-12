@@ -1,59 +1,91 @@
 #!/python-venv/bin/python
 
-
 import os
 import socket
 import time
-
-from typing import Literal, Never
+from typing import Never
 
 from impisc import logging
-from impisc.packets import TemperaturePacket
 from impisc.i2c.devices import pct2075
-from impisc.spi.devices import ltc2983
+from impisc.packets import TemperaturePacket
+from impisc.spi.devices.ltc2983 import LTC2983
 
 
-VALID_CHANNELS = Literal[2, 4, 6, 8, 10, 12, 14, 16, 18]
 MY_PORT = int(os.getenv("TEMPERATURE_MONITOR_PORT"))
 SEND_PORT = int(os.getenv("TEMPERATURE_UDPCAP_PORT"))
 CADENCE_SECONDS = int(os.getenv("TEMPERATURE_CADENCE"))
+
+RTD_CHANNELS = tuple(range(2, 20, 2))
+SENSE_CHANNEL = 20
+SENSE_RESISTANCE_OHMS = 5100
+RTD_EXCITATION_UA = 25   # Reduced from 100 uA (-12 dB step); try 10 uA for -20 dB
 RTD_VALUE_ERROR = -9990  # deciCelsius
 
 
+def _setup_ltc2983() -> LTC2983:
+    """Initialize and configure the LTC2983 once at daemon startup."""
+    device = LTC2983(
+        bus_num=0,
+        cs=0,
+        reset_pin=20,
+        interrupt_pin=21,
+        rejection="60",  # ~20% faster than default 50/60 Hz rejection
+    )
+    device.configure_sense_resistor(SENSE_CHANNEL, SENSE_RESISTANCE_OHMS)
+    for ch in RTD_CHANNELS:
+        device.configure_rtd(
+            channel=ch,
+            rtd_type="PT-500",
+            sense_channel=SENSE_CHANNEL,
+            excitation_ua=RTD_EXCITATION_UA,
+            curve="european",
+        )
+    device.set_conversion_mask(RTD_CHANNELS)
+    return device
+
+
 def main() -> Never:
-    """Loop indefinitely, sampling the RTDs with the LTC2983."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("", MY_PORT))
-    TEMPERATURE_FIELD_MAP = {
-        i: k[0] for (i, k) in zip(range(2, 20, 2), TemperaturePacket._fields_[1:])
-    }
+    """Periodically sample all RTDs in one quiet multi-channel burst and transmit UDP packets."""
+    channel_field_map = dict(zip(RTD_CHANNELS, (f[0] for f in TemperaturePacket._fields_[1:])))
+
     pct_device = pct2075.PCT2075(bus_number=1, address=0x49)
     pct_device.awake = True
-    while True:
-        packet = TemperaturePacket()
-        for i, k in TEMPERATURE_FIELD_MAP.items():
-            _, temperature = measure_rtd(i)
-            setattr(packet, k, temperature)
-        packet.fc_board_temperature = int(pct_device.read_temperature() * 10)
-        packet.timestamp = int(time.time())
-        sock.sendto(packet, ("localhost", SEND_PORT))
-        time.sleep(CADENCE_SECONDS)
 
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock,
+        _setup_ltc2983() as ltc,
+    ):
+        sock.bind(("", MY_PORT))
 
-def measure_rtd(channel: VALID_CHANNELS) -> tuple[bool, int]:
-    """Measure the RTD temperature at the specified channel [1,9].
-    Returned value is in units deciCelsius.
-    """
-    device = ltc2983.LTC2983(0, 0, 20, 21)
-    device.add_rtd_channel(channel, "PT-500", 20, 100, "european")
-    device.add_sense_resistor(20, 5100)
-    try:
-        temperature = int(device.read_conversion(channel, force_conversion=True) * 10)
-        if temperature != RTD_VALUE_ERROR:
-            return False, temperature
-    except ValueError as e:
-        logging.log_debug(f"Could not read RTD on channel {channel}\n{e}")
-    return True, TemperaturePacket.NULL_RTD_VALUE
+        while True:
+            packet = TemperaturePacket()
+            try:
+                results = ltc.measure_masked()
+            except (TimeoutError, RuntimeError) as exc:
+                logging.log_debug(f"LTC2983 burst failed ({exc}); resetting device")
+                for field_name in channel_field_map.values():
+                    setattr(packet, field_name, TemperaturePacket.NULL_RTD_VALUE)
+                try:
+                    ltc.reset()
+                except Exception as reset_exc:
+                    logging.log_debug(f"LTC2983 reset failed: {reset_exc}")
+            else:
+                for ch, field_name in channel_field_map.items():
+                    res = results[ch]
+                    deci_c = int(res.temperature_c * 10)
+                    if res.valid and deci_c != RTD_VALUE_ERROR:
+                        setattr(packet, field_name, deci_c)
+                    else:
+                        logging.log_debug(
+                            f"RTD fault on CH{ch}: {res.fault_summary()} "
+                            f"(status=0x{res.status:02x}, raw={res.temperature_c:.2f} C)"
+                        )
+                        setattr(packet, field_name, TemperaturePacket.NULL_RTD_VALUE)
+
+            packet.fc_board_temperature = int(pct_device.read_temperature() * 10)
+            packet.timestamp = int(time.time())
+            sock.sendto(packet, ("localhost", SEND_PORT))
+            time.sleep(CADENCE_SECONDS)
 
 
 if __name__ == "__main__":

@@ -1,341 +1,278 @@
-import struct
-import time
-
 from collections.abc import Iterable
 from dataclasses import dataclass
+import time
 
 from RPi import GPIO
-
-from .device import SPIDevice, Register, twos_complement_to_int
-
-GPIO.setmode(GPIO.BCM)
+import spidev
 
 
-@dataclass
-class LTCRegister(Register):
-    """Store information regarding a register for the LTC2983."""
+# SPI opcodes
+_SPI_WRITE = 0x02
+_SPI_READ = 0x03
+
+# LTC2983 memory map addresses
+_REG_COMMAND = 0x000
+_REG_RESULT_BASE = 0x010      # 4 bytes per channel (CH1..CH20)
+_REG_GLOBAL_CONFIG = 0x0F0    # 1 byte: units + line-frequency rejection
+_REG_MULTI_CONV_MASK = 0x0F4  # 4 bytes: bit (ch - 1) selects channel
+_REG_MUX_DELAY = 0x0FF        # 1 byte: extra mux settling delay (100 us/LSB)
+_REG_CONFIG_BASE = 0x200      # 4 bytes per channel (CH1..CH20)
+
+# Command register values
+_CMD_STARTUP_DONE = 0x40
+_CMD_START_MULTI = 0x80       # Channel 0 = convert all masked channels
+
+# Global configuration register values (Celsius, bit 2 = 0)
+_REJECTION_MAP = {
+    "50/60": 0x00,  # ~164 ms/ch (default)
+    "60": 0x01,     # ~132 ms/ch (~20% faster)
+    "50": 0x02,     # ~160 ms/ch
+}
+
+_RTD_TYPE_MAP = {
+    "PT-10": 0b01010,
+    "PT-50": 0b01011,
+    "PT-100": 0b01100,
+    "PT-200": 0b01101,
+    "PT-500": 0b01110,
+    "PT-1000": 0b01111,
+    "1000": 0b10000,
+    "NI-120": 0b10001,
+    "CUSTOM": 0b10010,
+}
+
+# Excitation current in microamps
+_RTD_EXCITATION_MAP = {
+    5: 0b0001,
+    10: 0b0010,
+    25: 0b0011,
+    50: 0b0100,
+    100: 0b0101,
+    250: 0b0110,
+    500: 0b0111,
+    1000: 0b1000,
+}
+
+_RTD_CURVE_MAP = {
+    "european": 0b00,
+    "american": 0b01,
+    "japanese": 0b10,
+    "its-90": 0b11,
+}
+
+_STATUS_VALID_ONLY = 0x01
+_STATUS_FAULTS = (
+    (0x80, "sensor hard failure"),
+    (0x40, "ADC hard failure"),
+    (0x20, "cold junction hard failure"),
+    (0x10, "cold junction soft failure"),
+    (0x08, "sensor above range"),
+    (0x04, "sensor below range"),
+    (0x02, "ADC out of range"),
+)
+
+
+@dataclass(frozen=True)
+class ConversionResult:
+    """Decoded result from an LTC2983 channel conversion register."""
+
+    temperature_c: float
+    status: int
 
     @property
-    def address_bytes(self) -> list[int, int]:
-        """Converts the address into a list of 2 bytes."""
-        return list(self.address.to_bytes(2))
+    def valid(self) -> bool:
+        """True only when the valid bit is set and no fault bits are active."""
+        return self.status == _STATUS_VALID_ONLY
+
+    def fault_summary(self) -> str:
+        """Human-readable description of status faults."""
+        if self.valid:
+            return "ok"
+        flags = [label for bit, label in _STATUS_FAULTS if self.status & bit]
+        if not (self.status & _STATUS_VALID_ONLY):
+            flags.append("result invalid")
+        return ", ".join(flags) or f"unknown status 0x{self.status:02x}"
 
 
-@dataclass
-class Channel:
-    number: int
-    sensor_type: str
-    config: int
+class LTC2983:
+    """SPI driver for the LTC2983 temperature measurement system."""
 
-    def __post_init__(self):
-        self.config_register = LTCRegister(
-            f"CH{self.number}_config", 0x200 + (self.number - 1) * 4, 32
-        )
-        self.conversion_register = LTCRegister(
-            f"CH{self.number}_conv", 0x010 + (self.number - 1) * 4, 32
-        )
+    def __init__(
+        self,
+        bus_num: int,
+        cs: int,
+        reset_pin: int,
+        interrupt_pin: int,
+        *,
+        spi_speed_hz: int = 500_000,
+        rejection: str = "60",
+        mux_delay_100us: int = 0,
+    ):
+        if rejection not in _REJECTION_MAP:
+            raise ValueError(f"Invalid rejection mode {rejection!r}; use {list(_REJECTION_MAP)}")
+        if not (0 <= mux_delay_100us <= 255):
+            raise ValueError("mux_delay_100us must be in [0, 255]")
 
-    @property
-    def config_address(self) -> int:
-        """Starting address for the channel configuration."""
-        return self.config_register.address
-
-    @property
-    def conversion_address(self) -> int:
-        """Starting address for the channel conversion result."""
-        return self.conversion_register.address
-
-
-class LTC2983(SPIDevice):
-    THERMOCOUPLE_TYPE_MAP = {
-        "J": 0b00001 << 27,
-        "K": 0b00010 << 27,
-        "E": 0b00011 << 27,
-        "N": 0b00100 << 27,
-        "R": 0b00101 << 27,
-        "S": 0b00110 << 27,
-        "T": 0b00111 << 27,
-        "B": 0b01000 << 27,
-    }
-    RTD_TYPE_MAP = {
-        "PT-10": 0b01010,
-        "PT-50": 0b01011,
-        "PT-100": 0b01100,
-        "PT-200": 0b01101,
-        "PT-500": 0b01110,
-        "PT-1000": 0b01111,
-        "1000": 0b10000,
-        "NI-120": 0b10001,
-        "CUSTOM": 0b10010,
-    }
-    RTD_EXCITATION_CURRENT_MAP = {
-        5: 0b0001,
-        10: 0b0010,
-        25: 0b0011,
-        50: 0b0100,
-        100: 0b0101,
-        250: 0b0110,
-        500: 0b0111,
-        1000: 0b1000,
-    }  # Keys are in microamps
-    RTD_COEFFICIENTS_MAP = {
-        "european": 0b00,
-        "american": 0b01,
-        "japanese": 0b10,
-        "ITS-90": 0b11,
-    }
-
-    def __init__(self, bus_num: int, cs: int, reset_pin: int, interrupt_pin: int):
-        """Initalizes the device by adding known registers and
-        pin connections. The device is reset and then waits until
-        the startup sequence is complete.
-        """
-        super().__init__(bus_num, cs)
-        self.channels = {}
-        self.add_register(LTCRegister("command", 0x000, 8))
-        self.add_register(LTCRegister("global_config", 0x0F0, 8))
         self.reset_pin = reset_pin
         self.interrupt_pin = interrupt_pin
-        GPIO.setup(reset_pin, GPIO.OUT)
-        GPIO.setup(interrupt_pin, GPIO.IN)
+        self._rejection_byte = _REJECTION_MAP[rejection]
+        self._mux_delay_100us = mux_delay_100us
+        self._channel_configs: dict[int, bytes] = {}
+        self._masked_channels: list[int] = []
+
+        # Keep the SPI file descriptor open for the lifetime of the device
+        self._spi = spidev.SpiDev()
+        self._spi.open(bus_num, cs)
+        self._spi.max_speed_hz = spi_speed_hz
+        self._spi.mode = 0
+
+        GPIO.setmode(GPIO.BCM)
+        GPIO.setup(self.reset_pin, GPIO.OUT, initial=GPIO.HIGH)
+        GPIO.setup(self.interrupt_pin, GPIO.IN)
+
         self.reset()
-        while not self.startup_complete:
-            time.sleep(0.01)
+
+    def __enter__(self) -> "LTC2983":
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Release SPI device and GPIO pins owned by this driver."""
+        self._spi.close()
+        GPIO.cleanup((self.reset_pin, self.interrupt_pin))
+
+    def _read_bytes(self, address: int, length: int) -> list[int]:
+        header = [_SPI_READ, (address >> 8) & 0xFF, address & 0xFF]
+        response = self._spi.xfer2(header + [0x00] * length)
+        return response[3:]
+
+    def _write_bytes(self, address: int, payload: Iterable[int]) -> None:
+        header = [_SPI_WRITE, (address >> 8) & 0xFF, address & 0xFF]
+        self._spi.writebytes(header + list(payload))
 
     @property
-    def startup_complete(self) -> bool:
-        """Check that the startup sequence is complete by checking that
-        the command register returns 0x40.
-        """
-        return self.read("command")[0] == 0x40
-
-    @property
-    def interrupt_status(self) -> bool:
-        """Returns the status of the interrupt pin. High (True) indicates
-        the conversion is complete.
-        """
+    def ready(self) -> bool:
+        """True when INTERRUPT is high (idle / startup or conversion complete)."""
         return bool(GPIO.input(self.interrupt_pin))
 
-    def reset(self):
-        """Reset the device by pulling the RESET pin low."""
-        GPIO.output(self.reset_pin, False)
-        # time.sleep(0.01)  # Arbitrary sleep time
-        GPIO.output(self.reset_pin, True)
-
-    def soft_reset(self):
-        """Reset by reinitalizing the registers."""
-        time.sleep(0.5)
-        for number in list(self.channels.keys()):
-            channel = Channel(
-                number, self.channels[number].sensor_type, self.channels[number].config
+    def _wait_ready(self, timeout_s: float) -> None:
+        """Block via GPIO edge wait until INTERRUPT goes high."""
+        if not self.ready:
+            GPIO.wait_for_edge(
+                self.interrupt_pin,
+                GPIO.RISING,
+                timeout=int(timeout_s * 1000),
             )
-            del self.channels[number]
-            del self.registers[channel.config_register.name]
-            del self.registers[channel.conversion_register.name]
-            self._add_channel(channel)
+        if not self.ready:
+            raise TimeoutError(f"LTC2983 did not complete within {timeout_s:.2f} s")
 
-    def read(self, register: str) -> Iterable[int]:
-        """Read data from the specified register."""
-        reg = self.registers[register]
-        header = [0x03] + reg.address_bytes
-        dummy = [0x000] * reg.num_bytes
-        # dummy keeps the clock running just long enough
-        # so that the device can output the requested data
-        with self.bus() as bus:
-            data = bus.xfer2(header + dummy)
+    def reset(self) -> None:
+        """Hardware-reset the LTC2983 and reapply global and channel configs."""
+        GPIO.output(self.reset_pin, GPIO.LOW)
+        time.sleep(0.001)  # Ensure clean reset pulse
+        GPIO.output(self.reset_pin, GPIO.HIGH)
 
-        # Skip first three since they're the READ_BYTE and two address bytes
-        return data[3:]
+        self._wait_ready(timeout_s=1.0)
+        if self._read_bytes(_REG_COMMAND, 1)[0] != _CMD_STARTUP_DONE:
+            raise RuntimeError("LTC2983 startup status did not report ready (0x40)")
 
-    def write(self, register: str, data: Iterable):
-        """Write data to the specified register."""
-        reg = self.registers[register]
-        header = [0x02] + reg.address_bytes
-        super().write(header + data)
+        self._write_bytes(_REG_GLOBAL_CONFIG, [self._rejection_byte])
+        if self._mux_delay_100us:
+            self._write_bytes(_REG_MUX_DELAY, [self._mux_delay_100us])
 
-    def start_conversion(self, channel: int):
-        """Initiates a conversion to the specified channel by writing to
-        the command register. channel must be within [1-20].
-        if the channel is not registered, an error is raised.
-        """
-        if f"CH{channel}_config" not in self.registers:
-            raise ValueError(
-                f'Channel "{channel}" not configured as measurement device.'
-            )
-        conv = 0b10000000 + channel
-        self.write("command", [conv])
-        while not self.interrupt_status:
-            # Wait for conversion to finish; otherwise the LTC2983 throws an error
-            time.sleep(0.001)
+        # Reapply any previously registered channels and scan mask (useful for recovery)
+        for ch, config_bytes in self._channel_configs.items():
+            self._write_bytes(_REG_CONFIG_BASE + (ch - 1) * 4, config_bytes)
+        if self._masked_channels:
+            self.set_conversion_mask(self._masked_channels)
 
-    def read_conversion(self, channel: int, force_conversion: bool = False) -> float:
-        """Read the conversion status for the specified channel.
-        Indefinitely waits for the interrupt pin to go high
-        if it is low. Returns the temperature.
-        """
-        while not self.interrupt_status:
-            time.sleep(0.001)
-        if force_conversion:
-            self.start_conversion(channel)
-        data = self.read(self.channels[channel].conversion_register.name)
-        unpacked = struct.unpack(">I", bytes([0] + data[1:]))[0]
-        status = data[0]
-        if status != 1:
-            self.soft_reset()
-            raise ValueError(
-                f"Conversion error; performing soft reset\n\tstatus: {status}\n\tdata: {data[0]:<08b}"
-            )
-        temperature = twos_complement_to_int(f"{unpacked:0b}".zfill(24)) / 1024
+    def configure_sense_resistor(self, channel: int, resistance_ohms: float) -> None:
+        """Configure a sense resistor channel (supports fractional ohms via 1/1024 LSB)."""
+        if channel not in range(2, 21):
+            raise ValueError(f"Sense resistor channel must be in [2, 20], got {channel}")
+        if not (0 < resistance_ohms < 131072):
+            raise ValueError(f"Resistance out of 27-bit range: {resistance_ohms}")
 
-        return temperature
+        raw = (0b11101 << 27) | round(resistance_ohms * 1024)
+        config_bytes = raw.to_bytes(4, "big")
+        self._channel_configs[channel] = config_bytes
+        self._write_bytes(_REG_CONFIG_BASE + (channel - 1) * 4, config_bytes)
 
-    def _interpret_conversion_error(self, status: int):
-        raise NotImplementedError("I dumb")
-
-    def _add_channel(self, channel: Channel):
-        """Add a configured channel to the device.
-        Automatically configures the corresponding registers.
-        """
-        if channel.number in self.channels:
-            raise ValueError(f"Channel {channel.number} already in device.")
-        self.channels[channel.number] = channel
-        self.add_register(channel.config_register)
-        self.add_register(channel.conversion_register)
-        self.write(channel.config_register.name, list(channel.config.to_bytes(4)))
-
-    def add_thermocouple_channel(
-        self,
-        channel: int,
-        thermocouple_type: str,
-        single_ended: bool,
-        cold_junction_channel: int,
-    ):
-        """Add a thermocouple-configured channel to the device.
-
-        cold_junction_channel specifies the cold junction channel:
-        CH1-20, or 0 for no compensation. If the number is outside
-        [0-20], then an error is raised.
-        """
-        if thermocouple_type not in self.THERMOCOUPLE_TYPE_MAP:
-            valid_types = "\n\t".join(self.THERMOCOUPLE_TYPE_MAP)
-            raise ValueError(
-                "Specified thermocouple type "
-                f'"{thermocouple_type}" either '
-                "not supported or invalid.\n"
-                f"Valid types:\n\t{valid_types}"
-            )
-        if channel not in range(1, 21):
-            raise ValueError(
-                f"Channel invalid:\ngave: {channel}, must be within [1-20]"
-            )
-        if channel == 1 and not single_ended:
-            raise ValueError(
-                "Channel cannot be differential and specified to channel 1."
-            )
-        if cold_junction_channel not in range(0, 21):
-            raise ValueError(
-                "Cold junction channel invalid:\ngave: "
-                f"{cold_junction_channel}, must be within [0-20]"
-            )
-        config = self.THERMOCOUPLE_TYPE_MAP[thermocouple_type]
-        config += cold_junction_channel << 22
-        config += single_ended << 21
-        config += False << 20  # over-current check
-        config += 0 << 18  # over-current value
-        chan = Channel(channel, "thermocouple", config)
-        self._add_channel(chan)
-
-    def add_diode_channel(
-        self,
-        channel: int,
-        single_ended: bool,
-        three_readings: bool,
-        perform_averaging: bool,
-        current_values: int,
-        ideality_factor: int,
-    ):
-        """Add a diode channel configured for cold junction measurements for
-        thermocouple corrections.
-
-        current_values must be 0, 1, 2, or 3
-
-        TODO: implement ideality_factor
-        """
-        config = 0b11100 << 27
-        config += single_ended << 26
-        config += three_readings << 25
-        config += perform_averaging << 24
-        config += current_values << 22
-        config += 0b0100000000000000000000  # TODO: default value for now
-        data = list(config.to_bytes(4))
-        channel = Channel(channel, "diode", config)
-        self._add_channel(channel)
-        self.write(channel.config_register.name, data)
-
-    def add_rtd_channel(
+    def configure_rtd(
         self,
         channel: int,
         rtd_type: str,
         sense_channel: int,
-        excitation_current: int,
-        rtd_coefficients: str,
-    ):
-        """Adds an RTD to the specified channel. The excitation current
-        is specified in microamps.
-
-        Currently only allows 2-wire RTDs using the internal ground.
-        """
-        rtd_coefficients = rtd_coefficients.lower()
-        if rtd_type not in self.RTD_TYPE_MAP:
-            valid_types = "\n\t".join(self.RTD_TYPE_MAP.keys())
-            raise ValueError(
-                "Specified RTD type "
-                f'"{rtd_type}" either '
-                "not supported or invalid.\n"
-                f"Valid types:\n\t{valid_types}"
-            )
+        excitation_ua: int,
+        curve: str = "european",
+    ) -> None:
+        """Configure a 2-wire internal-ground RTD channel."""
+        curve_key = curve.lower()
         if channel not in range(2, 21):
+            raise ValueError(f"RTD channel must be in [2, 20], got {channel}")
+        if sense_channel not in range(2, 21):
+            raise ValueError(f"Sense resistor channel must be in [2, 20], got {sense_channel}")
+        if rtd_type not in _RTD_TYPE_MAP:
+            raise ValueError(f"Unsupported RTD type {rtd_type!r}; use {list(_RTD_TYPE_MAP)}")
+        if excitation_ua not in _RTD_EXCITATION_MAP:
             raise ValueError(
-                f"Channel invalid:\ngave: {channel}, must be within [2-20]"
+                f"Unsupported excitation current {excitation_ua} uA; use {list(_RTD_EXCITATION_MAP)}"
             )
-        if channel not in range(2, 21):
-            raise ValueError(
-                "Sense resistor channel invalid:\ngave: "
-                f"{sense_channel}, must be within [2-20]"
-            )
-        if excitation_current not in self.RTD_EXCITATION_CURRENT_MAP:
-            valid_types = "\n\t".join(self.RTD_EXCITATION_CURRENT_MAP.keys())
-            raise ValueError(
-                "Specified excitation current "
-                f'"{excitation_current}" either '
-                "not supported or invalid.\n"
-                f"Valid types:\n\t{valid_types}"
-            )
-        if rtd_coefficients not in self.RTD_COEFFICIENTS_MAP:
-            valid_types = "\n\t".join(self.RTD_COEFFICIENTS_MAP.keys())
-            raise ValueError(
-                "Specified RTD coefficients "
-                f'"{rtd_coefficients}" either '
-                "not supported or invalid.\n"
-                f"Valid types:\n\t{valid_types}"
-            )
-        config = self.RTD_TYPE_MAP[rtd_type] << 27
-        config += sense_channel << 22
-        config += 0b0001 << 18  # sensor configuration (2-wire, internal GND)
-        config += self.RTD_EXCITATION_CURRENT_MAP[excitation_current] << 14
-        config += self.RTD_COEFFICIENTS_MAP[rtd_coefficients] << 12
-        chan = Channel(channel, "rtd", config)
-        self._add_channel(chan)
+        if curve_key not in _RTD_CURVE_MAP:
+            raise ValueError(f"Unsupported RTD curve {curve!r}; use {list(_RTD_CURVE_MAP)}")
 
-    def add_sense_resistor(self, channel: int, resistance: float):
-        """Adds a sense resistor to the specified channel. Resistance
-        must be in Ohms.
+        raw = (
+            (_RTD_TYPE_MAP[rtd_type] << 27)
+            | (sense_channel << 22)
+            | (0b0001 << 18)  # 2-wire RTD, internal ground, no current rotation
+            | (_RTD_EXCITATION_MAP[excitation_ua] << 14)
+            | (_RTD_CURVE_MAP[curve_key] << 12)
+        )
+        config_bytes = raw.to_bytes(4, "big")
+        self._channel_configs[channel] = config_bytes
+        self._write_bytes(_REG_CONFIG_BASE + (channel - 1) * 4, config_bytes)
 
-        I don't know how to elegantly add the decimal part of the resistance,
-        so that is just dropped for now. We can add it if we think it is
-        worthwhile (it probably isn't)
+    def set_conversion_mask(self, channels: Iterable[int]) -> None:
+        """Program the multi-channel conversion mask register (0x0F4..0x0F7)."""
+        ch_list = sorted(set(channels))
+        for ch in ch_list:
+            if ch not in self._channel_configs:
+                raise ValueError(f"Channel {ch} must be configured before adding to mask")
+
+        mask = 0
+        for ch in ch_list:
+            mask |= 1 << (ch - 1)
+
+        self._masked_channels = ch_list
+        self._write_bytes(_REG_MULTI_CONV_MASK, mask.to_bytes(4, "big"))
+
+    def measure_masked(self) -> dict[int, ConversionResult]:
+        """Run one back-to-back conversion across all masked channels and block-read results.
+
+        No SPI traffic occurs while the ADC conversions are running.
         """
-        config = 0b11101 << 27
-        config += resistance - (resistance % 1) << 10  # Remove decimal part
-        chan = Channel(channel, "sense", config)
-        self._add_channel(chan)
+        if not self._masked_channels:
+            raise RuntimeError("No channels enabled in conversion mask")
+
+        # Start multi-channel sweep and wait once for all channels to finish
+        self._write_bytes(_REG_COMMAND, [_CMD_START_MULTI])
+        self._wait_ready(timeout_s=max(1.0, len(self._masked_channels) * 0.3))
+
+        # Single contiguous SPI read spanning lowest to highest masked channel
+        first_ch = self._masked_channels[0]
+        last_ch = self._masked_channels[-1]
+        block = self._read_bytes(
+            _REG_RESULT_BASE + (first_ch - 1) * 4,
+            (last_ch - first_ch + 1) * 4,
+        )
+
+        results: dict[int, ConversionResult] = {}
+        for ch in self._masked_channels:
+            offset = (ch - first_ch) * 4
+            status = block[offset]
+            raw_temp = int.from_bytes(block[offset + 1 : offset + 4], "big", signed=True)
+            results[ch] = ConversionResult(temperature_c=raw_temp / 1024.0, status=status)
+
+        return results
