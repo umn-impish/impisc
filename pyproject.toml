@@ -10,7 +10,6 @@ packages = [
     'impisc.i2c',
     'impisc.i2c.devices',
     'impisc.spi',
-    'impisc.spi.devices',
 ]
 
 [project]

@@ -8,7 +8,7 @@ from typing import Never
 from impisc import logging
 from impisc.i2c.devices import pct2075
 from impisc.packets import TemperaturePacket
-from impisc.spi.devices.ltc2983 import LTC2983
+from impisc.spi.ltc2983 import LTC2983
 
 
 MY_PORT = int(os.getenv("TEMPERATURE_MONITOR_PORT"))

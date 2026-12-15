@@ -2,7 +2,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 import time
 
-from RPi import GPIO
+from gpiozero import DigitalInputDevice, DigitalOutputDevice
 import spidev
 
 
@@ -113,8 +113,6 @@ class LTC2983:
         if not (0 <= mux_delay_100us <= 255):
             raise ValueError("mux_delay_100us must be in [0, 255]")
 
-        self.reset_pin = reset_pin
-        self.interrupt_pin = interrupt_pin
         self._rejection_byte = _REJECTION_MAP[rejection]
         self._mux_delay_100us = mux_delay_100us
         self._channel_configs: dict[int, bytes] = {}
@@ -126,9 +124,10 @@ class LTC2983:
         self._spi.max_speed_hz = spi_speed_hz
         self._spi.mode = 0
 
-        GPIO.setmode(GPIO.BCM)
-        GPIO.setup(self.reset_pin, GPIO.OUT, initial=GPIO.HIGH)
-        GPIO.setup(self.interrupt_pin, GPIO.IN)
+        # Active-low RESET: initial_value=False drives the pin HIGH (not in reset)
+        self._reset = DigitalOutputDevice(reset_pin, active_high=False, initial_value=False)
+        # Push-pull INTERRUPT: no internal pull resistor; HIGH means idle/ready
+        self._interrupt = DigitalInputDevice(interrupt_pin, pull_up=None, active_state=True)
 
         self.reset()
 
@@ -141,7 +140,8 @@ class LTC2983:
     def close(self) -> None:
         """Release SPI device and GPIO pins owned by this driver."""
         self._spi.close()
-        GPIO.cleanup((self.reset_pin, self.interrupt_pin))
+        self._reset.close()
+        self._interrupt.close()
 
     def _read_bytes(self, address: int, length: int) -> list[int]:
         header = [_SPI_READ, (address >> 8) & 0xFF, address & 0xFF]
@@ -155,24 +155,20 @@ class LTC2983:
     @property
     def ready(self) -> bool:
         """True when INTERRUPT is high (idle / startup or conversion complete)."""
-        return bool(GPIO.input(self.interrupt_pin))
+        return self._interrupt.is_active
 
     def _wait_ready(self, timeout_s: float) -> None:
-        """Block via GPIO edge wait until INTERRUPT goes high."""
-        if not self.ready:
-            GPIO.wait_for_edge(
-                self.interrupt_pin,
-                GPIO.RISING,
-                timeout=int(timeout_s * 1000),
-            )
-        if not self.ready:
+        """Block until INTERRUPT goes low (busy) and returns high (ready)."""
+        # Ensure gpiozero's event thread processes the falling edge before waiting for rising
+        self._interrupt.wait_for_inactive(timeout=0.05)
+        if not self._interrupt.wait_for_active(timeout=timeout_s):
             raise TimeoutError(f"LTC2983 did not complete within {timeout_s:.2f} s")
 
     def reset(self) -> None:
         """Hardware-reset the LTC2983 and reapply global and channel configs."""
-        GPIO.output(self.reset_pin, GPIO.LOW)
+        self._reset.on()   # Pull active-low RESET pin LOW
         time.sleep(0.001)  # Ensure clean reset pulse
-        GPIO.output(self.reset_pin, GPIO.HIGH)
+        self._reset.off()  # Release RESET pin HIGH
 
         self._wait_ready(timeout_s=1.0)
         if self._read_bytes(_REG_COMMAND, 1)[0] != _CMD_STARTUP_DONE:
