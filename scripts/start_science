@@ -3,7 +3,7 @@
 source /data/config/variables.env
 
 
-turn_me_on="1 2 3 4 daqbox bias"
+turn_me_on="3 daqbox bias"
 for t in $turn_me_on; do
     toggle_power $t on
 done
@@ -24,5 +24,10 @@ if [ $? -ne 0 ]; then
     echo "<2> Failed to recalibrate DAQBOX after several attempts" >&2
     exit 1
 fi
+
+turn_me_on="1 2 4"
+for t in $turn_me_on; do
+    toggle_power $t on
+done
 
 sudo systemctl start nominal-science.service
