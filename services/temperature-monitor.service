@@ -5,7 +5,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-WorkingDirectory=/usr/local/bin
+WorkingDirectory=/home/impish
 EnvironmentFile=/data/config/variables.env
 ExecStart=temperature_monitor
 StandardOutput=inherit

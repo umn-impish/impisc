@@ -10,13 +10,14 @@ packages = [
     'impisc.i2c',
     'impisc.i2c.devices',
     'impisc.spi',
-    'impisc.spi.devices',
 ]
 
 [project]
 version = "0"
 name = "impisc"
 dependencies = [
+    "gpiozero",
+    "lgpio",
     "psutil>=7.2.2",
     "smbus2",
     "rpi-gpio>=0.7.1",
