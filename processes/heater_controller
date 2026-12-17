@@ -13,9 +13,6 @@ from typing import Literal
 from impisc import logging
 from impisc.packets import TemperaturePacket
 
-INSTRUMENT_HEATER_RTD_CHANNEL: int = 4
-ELECTRONICS_HEATER_RTD_CHANNEL: int = 4
-
 
 def turn_heater(state: Literal["on", "off"]):
     """Set the heater state using the `toggle_power` script."""
@@ -45,9 +42,6 @@ def main():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("localhost", my_port))
     logging.log_debug(f"Binding to port {my_port}")
-    logging.log_debug(
-        f"Instrument channel: {INSTRUMENT_HEATER_RTD_CHANNEL}\nElectronics channel: {ELECTRONICS_HEATER_RTD_CHANNEL}"
-    )
     logging.log_debug(
         f"Heater trigger temperature {trigger_temp} C with hysteresis {hysterisis} C"
     )
