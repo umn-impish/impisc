@@ -17,22 +17,22 @@ from impisc.packets import TemperaturePacket
 def turn_heater(state: Literal["on", "off"]):
     """Set the heater state using the `toggle_power` script."""
     logging.log_info(f"Toggling heaters {state}")
-    subprocess.run(f"toggle_power heater {state}", shell=True)
+    subprocess.run(f"toggle_power heater {state}", shell=True, check=False)
 
 
 def main():
     """Infinitely loop, receiving temperature packets and comparing the RTDs
     attached to the heaters against the trigger temperature.
     """
-    _trig = os.getenv("HEATER_TRIGGER_TEMPERATURE")
-    assert _trig is not None
-    trigger_temp: float = float(_trig)
-    _hyst = os.getenv("HEATER_HYSTERESIS")
-    assert _hyst is not None
-    hysterisis: float = float()
-    _port = os.getenv("HEATER_CONTROLLER_PORT")
-    assert _port is not None
-    my_port: int = int(_port)
+
+    def get_verif(s: str, t: type) -> float | int:
+        var = os.getenv(s)
+        assert var is not None
+        return t(var)
+
+    trigger_temp = get_verif("HEATER_TRIGGER_TEMPERATURE", float)
+    hysterisis = get_verif("HEATER_HYSTERESIS", float)
+    my_port = get_verif("HEATER_CONTROLLER_PORT", int)
     turn_heater("off")
     heater_on: bool = False
 
@@ -49,7 +49,7 @@ def main():
     while True:
         data: bytes = sock.recv(PKT_SZ)
         if len(data) != PKT_SZ:
-            # Ignore misshapen/empty packets
+            logging.log_warning(f"Ignoring misshapen packet of size {len(data)}")
             continue
         temp_packet: TemperaturePacket = TemperaturePacket.from_buffer_copy(data)
 
