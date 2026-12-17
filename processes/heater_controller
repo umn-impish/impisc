@@ -1,71 +1,74 @@
 #!/python-venv/bin/python
 """
-Basic heater control based on a low temperature threshold and hysteresis.
+Heater on/off controller based on a low temperature threshold and hysteresis.
 All temperatures in units of degrees Celsius.
 """
 
 import ctypes
 import os
 import socket
-
+import subprocess
 from typing import Literal
 
 from impisc import logging
 from impisc.packets import TemperaturePacket
 
 
-INSTRUMENT_HEATER_RTD_CHANNEL: int = 4
-ELECTRONICS_HEATER_RTD_CHANNEL: int = 4
-HEATER_TRIGGER_TEMPERATURE: int = int(os.getenv("HEATER_TRIGGER_TEMPERATURE"))
-HEATER_HYSTERESIS: int = int(os.getenv("HEATER_HYSTERESIS"))
-TURN_ON_TEMP = HEATER_TRIGGER_TEMPERATURE
-TURN_OFF_TEMP = HEATER_TRIGGER_TEMPERATURE + HEATER_HYSTERESIS
-MY_PORT: int = int(os.getenv("HEATER_CONTROLLER_PORT"))
-
-
-def set_heater_state(state: Literal["on", "off"]):
-    """Set the heater state with the `toggle_power` command.
-    Executes using os.system
-    """
-    if state not in ["on", "off"]:
-        raise ValueError(f"Specified heater state invalid: {state}\nDoing nothing.")
-    cmd: str = f"toggle_power heater {state}"
+def turn_heater(state: Literal["on", "off"]):
+    """Set the heater state using the `toggle_power` script."""
     logging.log_info(f"Toggling heaters {state}")
-    os.system(cmd)
+    subprocess.run(f"toggle_power heater {state}", shell=True, check=False)
 
 
 def main():
     """Infinitely loop, receiving temperature packets and comparing the RTDs
     attached to the heaters against the trigger temperature.
     """
-    set_heater_state("off")
+
+    def get_verif(s: str, t: type) -> float | int:
+        var = os.getenv(s)
+        assert var is not None
+        return t(var)
+
+    trigger_temp = get_verif("HEATER_TRIGGER_TEMPERATURE", float)
+    hysterisis = get_verif("HEATER_HYSTERESIS", float)
+    my_port = get_verif("HEATER_CONTROLLER_PORT", int)
+    turn_heater("off")
     heater_on: bool = False
 
+    turn_on_temp = trigger_temp
+    turn_off_temp = trigger_temp + hysterisis
+
+    logging.log_debug(f"Binding to port {my_port}")
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("localhost", MY_PORT))
-    logging.log_debug(f"Binding to port {MY_PORT}")
+    sock.bind(("localhost", my_port))
     logging.log_debug(
-        f"Instrument channel: {INSTRUMENT_HEATER_RTD_CHANNEL}\nElectronics channel: {ELECTRONICS_HEATER_RTD_CHANNEL}"
+        f"Heater trigger temperature {trigger_temp} C with hysteresis {hysterisis} C"
     )
-    logging.log_debug(
-        f"Heater trigger temperature {HEATER_TRIGGER_TEMPERATURE} C with hysteresis {HEATER_HYSTERESIS} C"
-    )
+    PKT_SZ = ctypes.sizeof(TemperaturePacket)
     while True:
-        data: bytes = sock.recv(ctypes.sizeof(TemperaturePacket))
-        packet: TemperaturePacket = TemperaturePacket.from_buffer_copy(data)
+        data: bytes = sock.recv(PKT_SZ)
+        if len(data) != PKT_SZ:
+            logging.log_warning(f"Ignoring misshapen packet of size {len(data)}")
+            continue
+        temp_packet: TemperaturePacket = TemperaturePacket.from_buffer_copy(data)
 
         temps_to_compare: list[float] = [
             # Convert from decidegC to degC
             t / 10
-            for t in [packet.daqbox, packet.fc_board_temperature, packet.bubba_amp]
+            for t in [
+                temp_packet.daqbox,
+                temp_packet.fc_board_temperature,
+                temp_packet.bubba_amp,
+            ]
             if t != TemperaturePacket.NULL_RTD_VALUE
         ]
 
-        if heater_on and (max(temps_to_compare) > TURN_OFF_TEMP):
-            set_heater_state("off")
+        if heater_on and (max(temps_to_compare) > turn_off_temp):
+            turn_heater("off")
             heater_on = False
-        elif not heater_on and (min(temps_to_compare) < TURN_ON_TEMP):
-            set_heater_state("on")
+        elif (not heater_on) and (min(temps_to_compare) < turn_on_temp):
+            turn_heater("on")
             heater_on = True
 
 
